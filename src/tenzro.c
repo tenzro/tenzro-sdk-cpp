@@ -1,25 +1,18 @@
-/* Minimal Tenzro JSON-RPC client core. POSIX sockets, plain HTTP only. */
-#define _POSIX_C_SOURCE 200809L
+/* Minimal Tenzro JSON-RPC client core over libcurl: HTTP and HTTPS. */
 #include "tenzro/tenzro.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <netdb.h>
-#include <poll.h>
+#include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 #define ERRLEN 256
 #define TIMEOUT_MS 10000
 #define MAX_RESPONSE (1u << 20) /* 1 MiB cap */
 
 struct TenzroClient {
-    char *host, *port, *path;
+    char *url;
     uint64_t expected_chain_id;
     unsigned long next_id;
     char err[ERRLEN];
@@ -31,7 +24,7 @@ const char *tenzro_status_str(TenzroStatus s) {
     switch (s) {
     case TENZRO_OK: return "ok";
     case TENZRO_ERR_INVALID_ARG: return "invalid argument";
-    case TENZRO_ERR_UNSUPPORTED_SCHEME: return "unsupported URL scheme (http:// only)";
+    case TENZRO_ERR_UNSUPPORTED_SCHEME: return "unsupported URL scheme (http:// or https:// only)";
     case TENZRO_ERR_CONNECT: return "connection error";
     case TENZRO_ERR_HTTP: return "http error";
     case TENZRO_ERR_RPC: return "json-rpc error";
@@ -55,22 +48,19 @@ static char *dup_n(const char *s, size_t n) {
 }
 
 TenzroClient *tenzro_client_new(const char *endpoint, uint64_t expected_chain_id) {
-    if (!endpoint || strncmp(endpoint, "http://", 7) != 0) return NULL;
-    const char *p = endpoint + 7;
-    const char *slash = strchr(p, '/');
-    size_t alen = slash ? (size_t)(slash - p) : strlen(p);
-    if (alen == 0) return NULL;
-    const char *colon = memchr(p, ':', alen);
-    size_t hlen = colon ? (size_t)(colon - p) : alen;
-    if (hlen == 0) return NULL;
+    if (!endpoint) return NULL;
+    size_t scheme = strncmp(endpoint, "https://", 8) == 0 ? 8
+                  : strncmp(endpoint, "http://", 7) == 0  ? 7
+                                                          : 0;
+    const char *authority = endpoint + scheme;
+    size_t alen = strcspn(authority, "/");
+    if (scheme == 0 || alen == 0 || authority[0] == ':' || authority[alen - 1] == ':') return NULL;
     TenzroClient *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    c->host = dup_n(p, hlen);
-    c->port = colon ? dup_n(colon + 1, alen - hlen - 1) : dup_n("80", 2);
-    c->path = slash ? dup_n(slash, strlen(slash)) : dup_n("/", 1);
+    c->url = dup_n(endpoint, strlen(endpoint));
     c->expected_chain_id = expected_chain_id;
     c->next_id = 1;
-    if (!c->host || !c->port || !c->path || !*c->port) {
+    if (!c->url) {
         tenzro_client_free(c);
         return NULL;
     }
@@ -79,98 +69,80 @@ TenzroClient *tenzro_client_new(const char *endpoint, uint64_t expected_chain_id
 
 void tenzro_client_free(TenzroClient *c) {
     if (!c) return;
-    free(c->host);
-    free(c->port);
-    free(c->path);
+    free(c->url);
     free(c);
 }
 
 const char *tenzro_last_error(const TenzroClient *c) { return c ? c->err : ""; }
 
-static int send_all(int fd, const char *b, size_t n) {
-    while (n) {
-        struct pollfd pf = {fd, POLLOUT, 0};
-        if (poll(&pf, 1, TIMEOUT_MS) <= 0) return -1;
-        ssize_t w = send(fd, b, n, 0);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        b += w; n -= (size_t)w;
+/* The response body as it arrives, bounded by MAX_RESPONSE. */
+struct body {
+    char *buf;
+    size_t len;
+    int too_large;
+};
+
+static size_t on_body(char *data, size_t size, size_t n, void *user) {
+    struct body *b = user;
+    size_t add = size * n;
+    if (b->len + add > MAX_RESPONSE) {
+        b->too_large = 1;
+        return 0;
     }
-    return 0;
+    char *nb = realloc(b->buf, b->len + add + 1);
+    if (!nb) return 0;
+    memcpy(nb + b->len, data, add);
+    b->buf = nb;
+    b->len += add;
+    b->buf[b->len] = 0;
+    return add;
 }
 
 /* Perform one HTTP POST; *resp is malloc'd internally and freed by the caller
- * of this static helper (never crosses the C ABI). Body is NUL-terminated. */
+ * of this static helper (never crosses the C ABI). Body is NUL-terminated.
+ * An https:// endpoint is reached over TLS with the peer's certificate and
+ * host name verified against the system's trust store. */
 static TenzroStatus http_post(TenzroClient *c, const char *body, char **resp) {
-    struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_socktype = SOCK_STREAM;
-    int g = getaddrinfo(c->host, c->port, &hints, &res);
-    if (g != 0) { set_err(c, "resolve failed: %s", gai_strerror(g)); return TENZRO_ERR_CONNECT; }
-    int fd = -1;
-    for (struct addrinfo *a = res; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (fd < 0) continue;
-        /* blocking connect bounded by SO_SNDTIMEO */
-        struct timeval tv = {TIMEOUT_MS / 1000, 0};
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
-        close(fd); fd = -1;
+    CURL *h = curl_easy_init();
+    if (!h) { set_err(c, "out of memory%s", ""); return TENZRO_ERR_CONNECT; }
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json");
+    struct body got = {NULL, 0, 0};
+    curl_easy_setopt(h, CURLOPT_URL, c->url);
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, (long)TIMEOUT_MS);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_body);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &got);
+    CURLcode rc = curl_easy_perform(h);
+    long status = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(h);
+    if (got.too_large) {
+        free(got.buf);
+        set_err(c, "response too large%s", "");
+        return TENZRO_ERR_HTTP;
     }
-    freeaddrinfo(res);
-    if (fd < 0) { set_err(c, "connect to %s failed", c->host); return TENZRO_ERR_CONNECT; }
-
-    size_t blen = strlen(body);
-    size_t hcap = blen + strlen(c->host) + strlen(c->path) + 256;
-    char *req = malloc(hcap);
-    if (!req) { close(fd); set_err(c, "out of memory%s", ""); return TENZRO_ERR_CONNECT; }
-    int hn = snprintf(req, hcap,
-        "POST %s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: application/json\r\n"
-        "Accept: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        c->path, c->host, c->port, blen, body);
-    int rc = send_all(fd, req, (size_t)hn);
-    free(req);
-    if (rc) { close(fd); set_err(c, "send failed%s", ""); return TENZRO_ERR_CONNECT; }
-
-    size_t cap = 4096, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) { close(fd); set_err(c, "out of memory%s", ""); return TENZRO_ERR_CONNECT; }
-    for (;;) {
-        struct pollfd pf = {fd, POLLIN, 0};
-        if (poll(&pf, 1, TIMEOUT_MS) <= 0) { free(buf); close(fd); set_err(c, "recv timeout%s", ""); return TENZRO_ERR_CONNECT; }
-        if (len + 1024 + 1 > cap) {
-            if (cap >= MAX_RESPONSE) { free(buf); close(fd); set_err(c, "response too large%s", ""); return TENZRO_ERR_HTTP; }
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) { free(buf); close(fd); set_err(c, "out of memory%s", ""); return TENZRO_ERR_CONNECT; }
-            buf = nb;
-        }
-        ssize_t r = recv(fd, buf + len, cap - len - 1, 0);
-        if (r < 0) { if (errno == EINTR) continue; free(buf); close(fd); set_err(c, "recv failed%s", ""); return TENZRO_ERR_CONNECT; }
-        if (r == 0) break;
-        len += (size_t)r;
+    if (rc != CURLE_OK) {
+        free(got.buf);
+        set_err(c, "request failed: %s", curl_easy_strerror(rc));
+        return TENZRO_ERR_CONNECT;
     }
-    close(fd);
-    buf[len] = 0;
-
-    if (strncmp(buf, "HTTP/1.", 7) != 0 || len < 12) { free(buf); set_err(c, "malformed HTTP response%s", ""); return TENZRO_ERR_HTTP; }
-    if (strncmp(buf + 9, "200", 3) != 0) {
-        char line[32]; strncpy(line, buf + 9, 3); line[3] = 0;
-        free(buf); set_err(c, "HTTP status %s", line); return TENZRO_ERR_HTTP;
+    if (status != 200) {
+        char line[24];
+        snprintf(line, sizeof line, "%ld", status);
+        free(got.buf);
+        set_err(c, "HTTP status %s", line);
+        return TENZRO_ERR_HTTP;
     }
-    char *hdr_end = strstr(buf, "\r\n\r\n");
-    if (!hdr_end) { free(buf); set_err(c, "malformed HTTP response%s", ""); return TENZRO_ERR_HTTP; }
-    /* Chunked bodies are not de-chunked; we ask for Connection: close and the
-     * node replies with Content-Length. Reject chunked explicitly. */
-    *hdr_end = 0;
-    char lower_hdr[1024]; size_t hl = strlen(buf); if (hl >= sizeof lower_hdr) hl = sizeof lower_hdr - 1;
-    for (size_t i = 0; i < hl; i++) lower_hdr[i] = (char)tolower((unsigned char)buf[i]);
-    lower_hdr[hl] = 0;
-    if (strstr(lower_hdr, "transfer-encoding: chunked")) { free(buf); set_err(c, "chunked responses unsupported%s", ""); return TENZRO_ERR_HTTP; }
-    memmove(buf, hdr_end + 4, strlen(hdr_end + 4) + 1);
-    *resp = buf;
+    *resp = got.buf ? got.buf : dup_n("", 0);
+    if (!*resp) { set_err(c, "out of memory%s", ""); return TENZRO_ERR_CONNECT; }
     return TENZRO_OK;
 }
 
-/* ---- minimal JSON: find a top-level key in an object, return value span ---- */
 static const char *skip_ws(const char *p) { while (*p && isspace((unsigned char)*p)) p++; return p; }
 
 /* Skip one JSON value starting at p; returns pointer past it, or NULL. */
