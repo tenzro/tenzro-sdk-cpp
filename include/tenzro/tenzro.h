@@ -5,9 +5,9 @@
  *
  * Scope: read-only calls on methods the node classifies as OPEN
  * (eth_chainId, eth_blockNumber, net_peerCount, eth_syncing, getHealth,
- * tenzro_getBalance). Transport is plain HTTP/1.1 over POSIX sockets:
- * "http://" endpoints only. "https://" is rejected with
- * TENZRO_ERR_UNSUPPORTED_SCHEME (no TLS in this version).
+ * tenzro_getBalance). Transport is libcurl: "http://" and "https://"
+ * endpoints, TLS with the peer's certificate and host name verified against
+ * the system's trust store.
  *
  * OWNERSHIP RULES
  *  - tenzro_client_new() returns a handle owned by the caller; release it
@@ -37,7 +37,7 @@ typedef struct TenzroClient TenzroClient; /* opaque */
 typedef enum TenzroStatus {
     TENZRO_OK = 0,
     TENZRO_ERR_INVALID_ARG = 1,         /* NULL pointer, bad address string, ... */
-    TENZRO_ERR_UNSUPPORTED_SCHEME = 2,  /* endpoint is not http:// */
+    TENZRO_ERR_UNSUPPORTED_SCHEME = 2,  /* endpoint is not http:// or https:// */
     TENZRO_ERR_CONNECT = 3,             /* resolve/connect/send/recv failed or timed out */
     TENZRO_ERR_HTTP = 4,                /* non-200 HTTP status or malformed response */
     TENZRO_ERR_RPC = 5,                 /* node returned a JSON-RPC error object */
@@ -60,7 +60,8 @@ int tenzro_abi_version(void);
 const char *tenzro_status_str(TenzroStatus s);
 
 /*
- * Create a client. `endpoint` is "http://host[:port][/path]" (copied).
+ * Create a client. `endpoint` is "http://" or "https://" followed by
+ * "host[:port][/path]" (copied).
  * `expected_chain_id`: 0 = do not check; otherwise tenzro_get_chain_id()
  * returns TENZRO_ERR_CHAIN_MISMATCH if the node reports another chain.
  * Does not touch the network. Returns NULL on bad endpoint or OOM.

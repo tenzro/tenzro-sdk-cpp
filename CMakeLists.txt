@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(tenzro-sdk-cpp VERSION 0.1.0 LANGUAGES C CXX)
+project(tenzro-cpp-sdk VERSION 0.2.4 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -8,8 +8,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(TENZRO_BUILD_EXAMPLES "Build examples" ON)
 option(TENZRO_BUILD_TESTS "Build tests" ON)
 
+find_package(CURL 7.85 REQUIRED)
+
 add_library(tenzro src/tenzro.c)
 add_library(tenzro::tenzro ALIAS tenzro)
+target_link_libraries(tenzro PUBLIC CURL::libcurl)
 target_include_directories(tenzro PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)

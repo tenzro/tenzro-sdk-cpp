@@ -33,11 +33,18 @@ static int listen_any(int* port) {
 
 int main() {
     int port;
-    { // https rejected, bad endpoints
-        tenzro::Client c("https://rpc.tenzro.com");
-        assert(!c.valid());
-        assert(!c.chain_id().ok());
+    { // bad endpoints
         tenzro::Client d("ftp://x"); assert(!d.valid());
+        tenzro::Client e("http://127.0.0.1:"); assert(!e.valid());
+        tenzro::Client f("https://"); assert(!f.valid());
+        assert(tenzro::Client("https://rpc.tenzro.com").valid());
+    }
+    { // an https endpoint is reached over TLS: a plain-HTTP server cannot answer it
+        int l = listen_any(&port);
+        std::thread t(serve, l, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x3444\"}", 1);
+        tenzro::Client c("https://127.0.0.1:" + std::to_string(port), 13380);
+        auto r = c.chain_id(); assert(!r.ok() && r.error().code == TENZRO_ERR_CONNECT);
+        t.join(); close(l);
     }
     { // chain id ok
         int l = listen_any(&port);
